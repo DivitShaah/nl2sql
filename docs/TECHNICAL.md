@@ -1,10 +1,10 @@
 # Technical documentation
 
-This document describes the implementation as it is built today. Groq provides LLM-based SQL generation when `GROQ_API_KEY` is configured; a local rule-based demo is used otherwise.
+This document describes the implementation as it is built today. Supabase PostgreSQL stores the sample data. Groq provides LLM-based SQL generation when `GROQ_API_KEY` is configured; a local rule-based demo is used otherwise.
 
 ## 1. Overview
 
-The tool turns a plain-English question into a SQL query, checks the query, runs it on a SQLite database and shows the result. It is a single Streamlit page, `app.py`, plus `backend.py` for Groq requests and a sample database.
+The tool turns a plain-English question into a SQL query, checks the query, runs it on Supabase PostgreSQL and shows the result. It is a single Streamlit page, `app.py`, plus `backend.py` for Groq requests and `db.py` for database connections.
 
 ### Request flow
 
@@ -13,7 +13,7 @@ The tool turns a plain-English question into a SQL query, checks the query, runs
 3. `process_question` calls `generate_sql`. It uses `backend.generate_sql` when `GROQ_API_KEY` is set and otherwise uses `generate_sql_demo`.
 4. In the Groq path, the backend sends a system message and the user's question as a user message, extracts the completion text and parses its JSON into SQL and an explanation.
 5. `is_single_select` checks that the SQL is one read-only SELECT statement.
-6. `run_query` runs the SQL on `company.db` and returns a pandas DataFrame.
+6. `run_query` runs the SQL on Supabase PostgreSQL in a read-only transaction and returns a pandas DataFrame.
 7. `process_question` returns a result dictionary, which is stored in `st.session_state["outcome"]`.
 8. The page draws the SQL, the explanation and the results table, or an inline message if a step failed.
 
@@ -42,10 +42,12 @@ Generation exceptions (including invalid or unparseable model responses) are log
 | File | Purpose |
 |---|---|
 | `app.py` | Interface, styling, SQL-generation routing, safety check, database access |
-| `create_db.py` | Builds `company.db` |
-| `company.db` | Sample SQLite database |
+| `create_db.py` | Creates the Supabase tables and seeds synthetic sample rows |
+| `db.py` | Loads connection settings and creates the SQLAlchemy engine |
+| `main.py` | Tests the Supabase database connection |
+| `company.db` | Local SQLite snapshot of sample data; not used by the app |
 | `.streamlit/config.toml` | Theme |
-| `requirements.txt` | Streamlit, pandas, Groq SDK and python-dotenv |
+| `requirements.txt` | Streamlit, pandas, Groq SDK, python-dotenv, Faker, SQLAlchemy and psycopg2 |
 | `backend.py` | Groq chat-completion request, system prompt and response parser |
 
 ## 3. Structure of app.py
@@ -54,7 +56,7 @@ The file is divided into numbered sections, each marked with a comment.
 
 | Section | Contents |
 |---|---|
-| 1. Imports and page setup | Imports, `st.set_page_config`, `DB_PATH` |
+| 1. Imports and page setup | Imports, `st.set_page_config`, environment setup |
 | 2. Page styling | `CUSTOM_CSS`, injected once with `st.markdown(..., unsafe_allow_html=True)` |
 | 3. Example questions and table descriptions | `EXAMPLES` list and `SCHEMA` dictionary |
 | 4. SQL generation and database access | `generate_sql_demo`, `generate_sql` routing and `run_query` |
@@ -106,11 +108,11 @@ This dispatcher checks `os.environ["GROQ_API_KEY"]`. If present, it calls `backe
 | Raises | Any database error, for example an unknown column. The caller handles it. |
 | Status | Real |
 
-It opens `company.db` with `mode=ro` (read-only), runs the query with `pd.read_sql_query` and closes the connection in a `finally` block. The read-only mode means the database cannot be changed through this connection, even if a bad query got past the safety check.
+It gets the cached SQLAlchemy engine, starts a transaction in read-only mode, runs the query with `pd.read_sql_query` and closes the connection when the context exits. The read-only transaction is an additional write-protection layer if a query gets past the text-based safety check.
 
 ### Groq prompt and API flow
 
-`backend.py` defines `MODEL` as `openai/gpt-oss-120b` and builds `SYSTEM_PROMPT` with the SQLite schema, allowed query constraints, date guidance, readable column aliases, explanation style and requested JSON object. This is system prompting and schema-aware prompting: the schema gives the model the table and column context it needs, while the rules constrain the requested response.
+`backend.py` defines `MODEL` as `openai/gpt-oss-120b` and builds `SYSTEM_PROMPT` with the PostgreSQL schema, allowed query constraints, date guidance, readable column aliases, explanation style and requested JSON object. This is system prompting and schema-aware prompting: the schema gives the model the table and column context it needs, while the rules constrain the requested response.
 
 The user's question is sent separately as a `{"role": "user", "content": question}` message. The backend imports `Groq`, initializes `Groq()` (which reads `GROQ_API_KEY` from the process environment), then makes an OpenAI-style chat-completions request through the Groq SDK with the model, `temperature=0` and the system/user messages. `temperature=0` reduces sampling variability; it does not guarantee correctness or eliminate hallucinations.
 
@@ -154,7 +156,7 @@ A button callback. It sets `st.session_state["question"]` to the example text. I
 |---|---|
 | `section_heading` | Draws a small heading with the `section-heading` style. Text is escaped with `html.escape`. |
 | `show_error` | Draws an inline message: a title line and a hint line, with a red left rule. Text is escaped. |
-| `format_sql` | Formats SQL clauses and top-level select expressions for display; it does not change the SQL passed to validation or SQLite. |
+| `format_sql` | Formats SQL clauses and top-level select expressions for display; it does not change the SQL passed to validation or execution. |
 | `show_table` | Draws the DataFrame at full width. It tries `width="stretch"` first and falls back to `use_container_width=True`, because older Streamlit versions reject the first form. |
 
 ## 5. Session state
@@ -185,7 +187,7 @@ Each message has a one-line hint under it.
 There are two layers.
 
 1. **Text check (`is_single_select`).** Allows one SELECT statement and rejects write keywords.
-2. **Read-only connection (`mode=ro`).** Even if a write statement passed the check, SQLite refuses it.
+2. **Read-only PostgreSQL transaction.** Even if a write statement passed the check, the query transaction is marked read-only.
 
 Limits of the text check:
 - It reads text. It is not a SQL parser.
@@ -193,7 +195,7 @@ Limits of the text check:
 - It does not determine whether an allowed SELECT answers the question correctly, is efficient, or avoids misleading results. A model-generated query may be syntactically valid but semantically wrong.
 - Query results are shown to anyone who can open the page. The tool has no login and no per-user permissions.
 
-Do not remove the read-only connection when connecting a real database. Use a database account that has read access only.
+Keep the read-only transaction and use a database account that has read access only. The current Supabase connection settings use the project database user, so a dedicated restricted application role is recommended before exposing the app publicly.
 
 ## 8. Theme and styling
 
@@ -218,7 +220,7 @@ Colours used: background `#F7F6F2`, text `#1B1B1B`, secondary text `#6B6B66`, ha
 
 ## 9. Database
 
-`create_db.py` builds `company.db`. Running it again deletes and rebuilds the file.
+`create_db.py` creates the tables in Supabase and inserts synthetic sample rows. It uses `CREATE TABLE IF NOT EXISTS` and conflict-safe inserts; rerunning it does not delete existing records. It requires the Supabase connection settings in the root `.env` file.
 
 **departments**
 
@@ -239,9 +241,118 @@ Colours used: background `#F7F6F2`, text `#1B1B1B`, secondary text `#6B6B66`, ha
 | salary | Annual salary |
 | hire_date | Date as YYYY-MM-DD |
 
-The sample data has 6 departments and 11 employees. Legal and Operations have no employees, so the "no employees" question returns two rows. Hire dates are calculated from the day `create_db.py` runs, so the "last two years" question keeps working.
+**projects**
 
-The same table and column descriptions appear in the `SCHEMA` dictionary in `app.py`, which feeds the "Database tables" expander. If the database changes, update both.
+| Column | Description |
+|---|---|
+| id | Unique number |
+| name | Synthetic project name |
+| department_id | Matches `departments.id` |
+| status | Planning, In Progress, Completed, or On Hold |
+| budget | Project budget |
+
+**employee_projects**
+
+| Column | Description |
+|---|---|
+| id | Unique number |
+| employee_id | Matches `employees.id` |
+| project_id | Matches `projects.id` |
+| assigned_date | Date as YYYY-MM-DD |
+| hours_per_week | Planned weekly hours |
+
+**sales**
+
+| Column | Description |
+|---|---|
+| id | Unique number |
+| employee_id | Matches `employees.id` |
+| customer | Synthetic customer company |
+| product | Product or service |
+| amount | Sale amount |
+| sale_date | Date as YYYY-MM-DD |
+
+**customers**
+
+| Column | Description |
+|---|---|
+| id | Unique number |
+| name | Synthetic customer company; matches `sales.customer` |
+| industry | Customer industry |
+| city | Customer city |
+| state | Customer state |
+| created_at | Date the customer record was created |
+
+**products**
+
+| Column | Description |
+|---|---|
+| id | Unique number |
+| name | Product name; matches `sales.product` |
+| category | Product category |
+| list_price | Standard listed price |
+
+**orders**
+
+| Column | Description |
+|---|---|
+| id | Unique number; maps to the corresponding `sales.id` |
+| customer_id | Matches `customers.id` |
+| employee_id | Matches `employees.id` |
+| order_date | Matches the corresponding sale date |
+| status | Pending, Completed, or Cancelled |
+
+**order_items**
+
+| Column | Description |
+|---|---|
+| id | Unique number |
+| order_id | Matches `orders.id` |
+| product_id | Matches `products.id` |
+| quantity | Number of units |
+| unit_price | Price per unit; order total is `SUM(quantity * unit_price)` |
+
+Each seeded order has one item and mirrors one row in `sales`. Use either `sales.amount` or `order_items` to calculate revenue, not both in the same aggregation.
+
+**salary_history**
+
+| Column | Description |
+|---|---|
+| id | Unique number |
+| employee_id | Matches `employees.id` |
+| effective_date | Date this salary took effect |
+| salary | Annual salary from that date |
+
+**project_milestones**
+
+| Column | Description |
+|---|---|
+| id | Unique number |
+| project_id | Matches `projects.id` |
+| name | Requirements, Design, Implementation, or Launch |
+| due_date | Milestone due date |
+| status | Not Started, In Progress, or Completed |
+
+The additional employee, purchasing, and support tables are:
+
+| Table | Relationships and purpose | Sample rows |
+|---|---|---:|
+| `office_locations` | Office directory used by employee location history | 8 |
+| `employee_location_history` | Employee-to-office assignments; `end_date IS NULL` means current | 1,237 |
+| `performance_reviews` | Employee reviews, with a different employee as reviewer | 2,000 |
+| `leave_requests` | Employee leave type, dates, requested days, and approval status | 1,200 |
+| `training_courses` | Course catalog | 12 |
+| `employee_training` | Employee enrollment, completion status, and score | 2,500 |
+| `vendors` | Vendor directory | 40 |
+| `purchase_orders` | Vendor orders created by employees | 500 |
+| `purchase_order_items` | Product lines for purchase orders | 1,125 |
+| `vendor_invoices` | Vendor invoices linked to purchase orders | 500 |
+| `vendor_payments` | Payments linked to invoices; some invoices are partially paid | 304 |
+| `support_tickets` | Customer issues with optional employee assignment | 600 |
+
+The current Supabase sample contains 8 departments, 1,000 employees, 30 projects, 2,000 employee-project assignments, 1,000 sales, 980 customers, 10 products, 1,000 orders, 1,000 order items, 1,991 salary-history records, 120 project milestones, and the 12 additional tables above (19,165 rows total). Faker generates synthetic names and business data; fixed random seeds make non-date values repeatable. Legal and Operations intentionally have no employees, preserving the "no employees" example. Dates are stored as PostgreSQL `DATE` values and generated relative to the day the script runs.
+
+The table and column descriptions appear in the `SCHEMA` dictionary in `app.py` and `SCHEMA_TEXT` in `backend.py`; both should stay aligned with the database.
 
 ## 10. Prompt design
 
@@ -250,7 +361,7 @@ The prompt demonstrates these techniques:
 - **System prompt:** `SYSTEM_PROMPT` sets the model's role and supplies the schema, dialect, restrictions and explanation requirements.
 - **User prompt:** the submitted natural-language question is sent in a separate user message.
 - **Schema-aware context:** `SCHEMA_TEXT` lists the actual tables, columns, relationship and useful value/date information. Keep it synchronized with `create_db.py`.
-- **Instructions and constraints:** the system prompt asks for one read-only SQLite SELECT, forbids invented schema names, requests readable aliases and limits the explanation to plain language.
+- **Instructions and constraints:** the system prompt asks for one read-only PostgreSQL SELECT, forbids invented schema names, requests readable aliases and limits the explanation to plain language.
 - **Structured response:** the system prompt requests one JSON object with `answerable`, `sql` and `explanation`. `parse_reply` parses and validates required content, but this is prompt-requested JSON rather than provider-enforced schema output.
 - **Temperature:** the request sets `temperature=0` to reduce variation. It is not a factuality or safety guarantee.
 
@@ -259,7 +370,7 @@ The schema and constraints help the model but cannot prevent hallucinations. The
 ## 11. Known limitations
 
 - The Groq response is not guaranteed to be correct, even when it parses and passes `is_single_select`.
-- The safety check is a text check, not a SQL parser; the read-only SQLite connection prevents database writes but does not check query meaning or resource usage.
+- The safety check is a text check, not a SQL parser; the read-only PostgreSQL transaction prevents database writes but does not check query meaning or resource usage.
 - Without `GROQ_API_KEY`, `generate_sql_demo` uses fixed keyword rules and falls back to a general first-ten-rows query.
 - There is no login, no per-user permission system and no limit on how often queries run.
 - The sample data is not real employee data.
@@ -274,7 +385,7 @@ The schema and constraints help the model but cannot prevent hallucinations. The
 | Browser page is blank | Server not running, or an old tab | Check the terminal for a Local URL. Open a fresh tab and press Ctrl+Shift+R. Check whether the port is 8502 or higher. |
 | Theme not applied (background is white) | `.streamlit` is a file, not a folder, or is in the wrong place | It must be a folder named `.streamlit`, next to `app.py`, containing `config.toml`. |
 | Ctrl+C shows `ConnectionResetError` | Windows closes the browser connection during shutdown | Harmless. Close the browser tab, or kill the terminal. |
-| Every question shows "could not be run on the database" | `company.db` is missing | Run `python create_db.py`. The terminal log shows `unable to open database file`. |
+| Every question shows "could not be run on the database" | Supabase settings are wrong, connection unavailable, or tables are missing | Run `python main.py` to test connectivity; verify the `.env` settings, then run `python create_db.py` to create and seed tables. |
 | Groq generation fails | `GROQ_API_KEY` is missing/invalid, the model is unavailable, or the API response is unusable | Check the key in `.env`, the terminal log and the current Groq model list. Without a key, the app uses the local demo rules. |
 | Table does not appear | Older Streamlit version | `show_table` already falls back. Upgrade with `pip install --upgrade streamlit` if it persists. |
 | Nothing happens after clicking Generate SQL | The question box is empty, or the file was not saved | Enter a question, save the file, and click Rerun. |
@@ -284,7 +395,7 @@ The schema and constraints help the model but cannot prevent hallucinations. The
 1. **Understand how LLMs work:** The backend sends a system prompt plus a user question to a chat-completion model. The schema provides context; the model generates SQL and an explanation. Hallucinations remain possible, so generated SQL and results need review.
 2. **Learn prompting techniques:** The implementation demonstrates system prompting, user prompting, schema-aware prompting, explicit instructions and constraints, a requested structured JSON response, and the effect/limitation of `temperature=0`.
 3. **Get familiar with OpenAI-style APIs:** The Groq SDK uses chat-completion message roles and a completion response. The code shows environment-based authentication, client initialization, model selection, request creation, content extraction, JSON parsing and exception handling.
-4. **Build a simple AI application:** The Streamlit question flows through Python to Groq (or the local fallback), JSON parsing, the SQL safety check, read-only SQLite execution, DataFrame creation and display of the SQL, explanation and results.
+4. **Build a simple AI application:** The Streamlit question flows through Python to Groq (or the local fallback), JSON parsing, the SQL safety check, a read-only PostgreSQL transaction, DataFrame creation and display of the SQL, explanation and results.
 
 ## 14. What happens during an LLM request
 
@@ -300,12 +411,12 @@ The model can still produce a confident-looking answer that is wrong. It may mis
 | Model instructions or response format | `backend.py` (`SYSTEM_PROMPT` and `parse_reply`) | The prompt describes what the model should return; the parser determines what the app can accept. |
 | Groq model or request settings | `backend.py` (`MODEL` and `generate_sql`) | The model ID, temperature and messages are set at the API boundary. Check the current Groq model list before changing the ID. |
 | No-key demo responses | `app.py` (`generate_sql_demo`) | These keyword rules are only the local fallback, not the Groq prompt. |
-| SQL safety or execution | `app.py` (`is_single_select`, `process_question`, `run_query`) | Validation happens before execution; SQLite is opened read-only as a second write-protection layer. |
+| SQL safety or execution | `app.py` (`is_single_select`, `process_question`, `run_query`) | Validation happens before execution; PostgreSQL read-only transactions provide an additional write-protection layer. |
 | Page wording or display | `app.py` sections 2 and 7–10 | CSS, shared display helpers and page sections live in the same file. `format_sql` changes display formatting only. |
 | Python packages | `requirements.txt` | Keep installed dependencies documented with the project. |
-| API credentials | Root `.env` and `.gitignore` | Keep `GROQ_API_KEY` out of source code and version control. Never paste the value into documentation or screenshots. |
+| API/database credentials | Root `.env` and `.gitignore` | Keep `GROQ_API_KEY` and Supabase database credentials out of source code and version control. Never paste values into documentation or screenshots. |
 
-`python create_db.py` deletes and rebuilds `company.db`. Run it only when the sample database needs to be recreated; it is not needed for each app launch.
+Run `python create_db.py` after configuring `.env` to create and seed Supabase. It is safe to rerun and is not needed for each app launch.
 
 ## 16. Run and check changes
 
@@ -318,7 +429,7 @@ python -m streamlit run app.py
 For a quick syntax check after Python edits:
 
 ```
-python -m py_compile app.py backend.py create_db.py
+python -m py_compile app.py backend.py create_db.py db.py main.py
 ```
 
 Then check the normal question flow, one blocked/non-SELECT query, a database error, and the no-key demo if the change affects those paths. To check the Groq path, use a valid key and a non-sensitive test question; that sends the question to Groq. There is no automated test suite in the project yet, so record which manual checks were run when making a functional change.
@@ -328,7 +439,7 @@ Then check the normal question flow, one blocked/non-SELECT query, a database er
 1. Start with the problem: users need answers from employee data without writing SQL.
 2. Show the Streamlit page and enter one of the example questions.
 3. Trace the request: `app.py` selects the Groq path when the key is configured; `backend.py` sends the system prompt and question, then parses the completion as JSON. Without a key, the local demo rules are used.
-4. Explain the two checks after generation: `is_single_select` applies the app's read-only SELECT policy, then `run_query` executes against SQLite opened with `mode=ro`.
+4. Explain the two checks after generation: `is_single_select` applies the app's read-only SELECT policy, then `run_query` executes inside a PostgreSQL read-only transaction.
 5. Show the displayed SQL, explanation and result rows. Explain that generated SQL is not guaranteed correct and should be checked before being used for decisions.
 
 The main learning point is the complete path from a natural-language request to a result table, not just the model call. The schema and prompt guide generation, while Python handles parsing, safety checks, database access and display.

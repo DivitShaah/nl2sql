@@ -2,20 +2,25 @@ import html
 import logging
 import os
 import re
-import sqlite3
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+from sqlalchemy import text
 from dotenv import load_dotenv
+
+from db import create_database_engine
 
 st.set_page_config(page_title="Natural Language to SQL Generator", layout="centered")
 
-# Where the database file lives: company.db, in the same folder as app.py.
-DB_PATH = Path(__file__).parent / "company.db"
-
 # Read GROQ_API_KEY from the .env file in the same folder as app.py
 load_dotenv(Path(__file__).parent / ".env")
+
+
+@st.cache_resource
+def get_database_engine():
+    return create_database_engine()
+
 
 # 2. Page styling
 CUSTOM_CSS = """<style>
@@ -181,6 +186,178 @@ SCHEMA = {
         "name": "Department name.",
         "location": "Department's office location.",
     },
+    "projects": {
+        "id": "Unique identifier for each project.",
+        "name": "Project name.",
+        "department_id": "Identifier of the department responsible for the project.",
+        "status": "Project status.",
+        "budget": "Project budget.",
+    },
+    "employee_projects": {
+        "id": "Unique identifier for each project assignment.",
+        "employee_id": "Identifier of the assigned employee.",
+        "project_id": "Identifier of the project.",
+        "assigned_date": "Date the employee joined the project.",
+        "hours_per_week": "Employee's planned weekly hours for the project.",
+    },
+    "sales": {
+        "id": "Unique identifier for each sales record.",
+        "employee_id": "Identifier of the employee responsible for the sale.",
+        "customer": "Synthetic customer company name.",
+        "product": "Product or service sold.",
+        "amount": "Sale amount.",
+        "sale_date": "Date the sale was recorded.",
+    },
+    "customers": {
+        "id": "Unique identifier for each customer.",
+        "name": "Customer company name.",
+        "industry": "Customer's industry.",
+        "city": "Customer's city.",
+        "state": "Customer's state.",
+        "created_at": "Date the customer record was created.",
+    },
+    "products": {
+        "id": "Unique identifier for each product.",
+        "name": "Product name.",
+        "category": "Product category.",
+        "list_price": "Standard listed price.",
+    },
+    "orders": {
+        "id": "Unique identifier for each order.",
+        "customer_id": "Identifier of the customer who placed the order.",
+        "employee_id": "Identifier of the employee who handled the order.",
+        "order_date": "Date the order was placed.",
+        "status": "Order status: Pending, Completed, or Cancelled.",
+    },
+    "order_items": {
+        "id": "Unique identifier for each order line.",
+        "order_id": "Identifier of the order.",
+        "product_id": "Identifier of the product.",
+        "quantity": "Number of product units in the order line.",
+        "unit_price": "Price per unit for this order line.",
+    },
+    "salary_history": {
+        "id": "Unique identifier for each salary record.",
+        "employee_id": "Identifier of the employee.",
+        "effective_date": "Date this salary took effect.",
+        "salary": "Employee's annual salary on that date.",
+    },
+    "project_milestones": {
+        "id": "Unique identifier for each project milestone.",
+        "project_id": "Identifier of the project.",
+        "name": "Milestone name.",
+        "due_date": "Milestone due date.",
+        "status": "Milestone status.",
+    },
+    "office_locations": {
+        "id": "Unique identifier for each office.",
+        "name": "Office name.",
+        "city": "Office city.",
+        "state": "Office state.",
+        "country": "Office country.",
+        "timezone": "Office timezone.",
+    },
+    "employee_location_history": {
+        "id": "Unique identifier for each employee location period.",
+        "employee_id": "Identifier of the employee.",
+        "location_id": "Identifier of the office.",
+        "start_date": "First date at this office.",
+        "end_date": "Last date at this office; null means current.",
+    },
+    "performance_reviews": {
+        "id": "Unique identifier for each review.",
+        "employee_id": "Identifier of the reviewed employee.",
+        "reviewer_id": "Identifier of the reviewing employee.",
+        "review_period_start": "First date in the review period.",
+        "review_period_end": "Last date in the review period.",
+        "review_date": "Date the review was completed.",
+        "rating": "Review rating from 1 to 5.",
+        "comments": "Written review comments.",
+    },
+    "leave_requests": {
+        "id": "Unique identifier for each leave request.",
+        "employee_id": "Identifier of the employee requesting leave.",
+        "leave_type": "Annual, Sick, Personal, Parental, or Unpaid leave.",
+        "start_date": "First day of the requested leave.",
+        "end_date": "Last day of the requested leave.",
+        "requested_days": "Number of requested calendar days.",
+        "status": "Pending, Approved, Rejected, or Cancelled.",
+        "requested_at": "Timestamp when the request was submitted.",
+    },
+    "training_courses": {
+        "id": "Unique identifier for each training course.",
+        "name": "Course name.",
+        "category": "Course category.",
+        "duration_hours": "Course duration in hours.",
+        "is_required": "Whether the course is required.",
+    },
+    "employee_training": {
+        "id": "Unique identifier for each employee enrollment.",
+        "employee_id": "Identifier of the enrolled employee.",
+        "course_id": "Identifier of the training course.",
+        "enrolled_on": "Enrollment date.",
+        "completed_on": "Completion date, if completed.",
+        "status": "Enrolled, In Progress, Completed, or Cancelled.",
+        "score": "Course score from 0 to 100, when completed.",
+    },
+    "vendors": {
+        "id": "Unique identifier for each vendor.",
+        "name": "Vendor company name.",
+        "contact_name": "Vendor contact person.",
+        "email": "Vendor contact email.",
+        "phone": "Vendor contact phone.",
+        "city": "Vendor city.",
+        "state": "Vendor state.",
+        "country": "Vendor country.",
+        "active": "Whether the vendor is active.",
+        "created_at": "Date the vendor record was created.",
+    },
+    "purchase_orders": {
+        "id": "Unique identifier for each purchase order.",
+        "vendor_id": "Identifier of the vendor.",
+        "created_by_employee_id": "Employee who created the order.",
+        "order_date": "Purchase order date.",
+        "expected_delivery_date": "Expected delivery date.",
+        "status": "Draft, Submitted, Approved, Partially Received, Received, or Cancelled.",
+    },
+    "purchase_order_items": {
+        "id": "Unique identifier for each purchase order line.",
+        "purchase_order_id": "Identifier of the purchase order.",
+        "product_id": "Identifier of the product.",
+        "quantity": "Number of units ordered.",
+        "unit_cost": "Cost per unit.",
+    },
+    "vendor_invoices": {
+        "id": "Unique identifier for each vendor invoice.",
+        "vendor_id": "Identifier of the vendor.",
+        "purchase_order_id": "Identifier of the related purchase order.",
+        "invoice_number": "Vendor invoice reference.",
+        "invoice_date": "Invoice date.",
+        "due_date": "Payment due date.",
+        "total_amount": "Invoice amount.",
+        "status": "Received, Partially Paid, Paid, Overdue, or Cancelled.",
+    },
+    "vendor_payments": {
+        "id": "Unique identifier for each vendor payment.",
+        "invoice_id": "Identifier of the invoice being paid.",
+        "payment_date": "Payment date.",
+        "amount": "Payment amount.",
+        "payment_method": "Bank Transfer, Credit Card, Cheque, or Cash.",
+        "status": "Pending, Completed, Failed, or Refunded.",
+        "reference": "Payment reference.",
+    },
+    "support_tickets": {
+        "id": "Unique identifier for each support ticket.",
+        "customer_id": "Identifier of the customer who opened the ticket.",
+        "assigned_employee_id": "Assigned employee, if any.",
+        "subject": "Ticket subject.",
+        "description": "Ticket description.",
+        "priority": "Low, Medium, High, or Urgent.",
+        "status": "Open, In Progress, Waiting on Customer, Resolved, or Closed.",
+        "channel": "Email, Phone, Web, or In Person.",
+        "opened_at": "Timestamp when the ticket was opened.",
+        "closed_at": "Closing timestamp, if resolved or closed.",
+    },
 }
 
 
@@ -283,7 +460,8 @@ def generate_sql_demo(question):
         return {
             "sql": (
                 "SELECT name, job_title, hire_date FROM employees "
-                "WHERE hire_date >= date('now', '-2 years') ORDER BY hire_date DESC;"
+                "WHERE hire_date >= CURRENT_DATE - INTERVAL '2 years' "
+                "ORDER BY hire_date DESC;"
             ),
             "explanation": (
                 "The query filters employees hired within the last two years. "
@@ -308,13 +486,11 @@ def generate_sql(question):
     return generate_sql_demo(question)
 
 def run_query(sql):
-    """Runs the SQL on company.db (opened read-only). Returns a pandas DataFrame."""
-    # mode=ro means read-only: the database cannot be changed through this connection
-    connection = sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)
-    try:
-        return pd.read_sql_query(sql, connection)
-    finally:
-        connection.close()  # always close the file, even if the query failed
+    """Runs a read-only query on Supabase PostgreSQL and returns a DataFrame."""
+    with get_database_engine().connect() as connection:
+        with connection.begin():
+            connection.exec_driver_sql("SET TRANSACTION READ ONLY")
+            return pd.read_sql_query(text(sql), connection)
 
 
 # 5. Query safety checks and result handling

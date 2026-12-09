@@ -2,3 +2,6 @@ streamlit>=1.39
 pandas
 groq
 python-dotenv
+Faker
+SQLAlchemy
+psycopg2

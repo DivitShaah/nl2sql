@@ -20,19 +20,108 @@ MODEL = "openai/gpt-oss-120b"
 # What the model is told about the database. If you add a table or column,
 # add it here as well, or the model will not know it exists.
 SCHEMA_TEXT = """
-Database: SQLite. Two tables.
+Database: PostgreSQL on Supabase. All records are synthetic sample data.
 
 departments(id INTEGER, name TEXT, location TEXT)
-  name is one of: Engineering, Sales, HR, Finance, Legal, Operations.
+  Departments include Engineering, Sales, HR, Finance, Legal, Operations,
+  Marketing, and Customer Support. Legal and Operations have no employees.
 
 employees(id INTEGER, name TEXT, department_id INTEGER, job_title TEXT,
-          salary INTEGER, hire_date TEXT)
+          salary INTEGER, hire_date DATE)
+  department_id matches departments.id. salary is annual pay.
+  hire_date is a DATE.
+
+projects(id INTEGER, name TEXT, department_id INTEGER, status TEXT, budget INTEGER)
   department_id matches departments.id.
-  salary is annual pay.
-  hire_date is text in YYYY-MM-DD format.
+
+employee_projects(id INTEGER, employee_id INTEGER, project_id INTEGER,
+                  assigned_date DATE, hours_per_week INTEGER)
+  employee_id matches employees.id; project_id matches projects.id.
+
+sales(id INTEGER, employee_id INTEGER, customer TEXT, product TEXT,
+      amount INTEGER, sale_date DATE)
+  employee_id matches employees.id. Customer names and sales records are synthetic.
+  sale_date is a DATE.
+  This is the simple sales table. Do not combine it with orders when summing revenue.
+
+customers(id INTEGER, name TEXT, industry TEXT, city TEXT, state TEXT, created_at DATE)
+
+products(id INTEGER, name TEXT, category TEXT, list_price INTEGER)
+
+orders(id INTEGER, customer_id INTEGER, employee_id INTEGER, order_date DATE,
+       status TEXT)
+  customer_id matches customers.id; employee_id matches employees.id.
+  Each order mirrors one record in sales.
+
+order_items(id INTEGER, order_id INTEGER, product_id INTEGER,
+            quantity INTEGER, unit_price INTEGER)
+  order_id matches orders.id; product_id matches products.id.
+  Order value is SUM(quantity * unit_price). Each seeded order has one item.
+
+salary_history(id INTEGER, employee_id INTEGER, effective_date DATE, salary INTEGER)
+  employee_id matches employees.id. There are one or two records per employee.
+
+project_milestones(id INTEGER, project_id INTEGER, name TEXT, due_date DATE,
+                   status TEXT)
+  project_id matches projects.id.
+
+office_locations(id INTEGER, name TEXT, city TEXT, state TEXT, country TEXT,
+                 timezone TEXT)
+
+employee_location_history(id INTEGER, employee_id INTEGER, location_id INTEGER,
+                          start_date DATE, end_date DATE)
+  employee_id matches employees.id; location_id matches office_locations.id.
+  end_date IS NULL marks the employee's current office.
+
+performance_reviews(id INTEGER, employee_id INTEGER, reviewer_id INTEGER,
+                    review_period_start DATE, review_period_end DATE,
+                    review_date DATE, rating NUMERIC, comments TEXT)
+  employee_id and reviewer_id both match employees.id; they are different people.
+
+leave_requests(id INTEGER, employee_id INTEGER, leave_type TEXT, start_date DATE,
+               end_date DATE, requested_days NUMERIC, status TEXT,
+               requested_at TIMESTAMPTZ)
+  employee_id matches employees.id. requested_days counts calendar days.
+
+training_courses(id INTEGER, name TEXT, category TEXT, duration_hours NUMERIC,
+                 is_required BOOLEAN)
+
+employee_training(id INTEGER, employee_id INTEGER, course_id INTEGER,
+                  enrolled_on DATE, completed_on DATE, status TEXT, score NUMERIC)
+  employee_id matches employees.id; course_id matches training_courses.id.
+  Completed enrollments have a completion date and score.
+
+vendors(id INTEGER, name TEXT, contact_name TEXT, email TEXT, phone TEXT,
+        city TEXT, state TEXT, country TEXT, active BOOLEAN, created_at DATE)
+
+purchase_orders(id INTEGER, vendor_id INTEGER, created_by_employee_id INTEGER,
+                order_date DATE, expected_delivery_date DATE, status TEXT)
+  vendor_id matches vendors.id; created_by_employee_id matches employees.id.
+
+purchase_order_items(id INTEGER, purchase_order_id INTEGER, product_id INTEGER,
+                     quantity INTEGER, unit_cost NUMERIC)
+  purchase_order_id matches purchase_orders.id; product_id matches products.id.
+  Purchase order total is SUM(quantity * unit_cost).
+
+vendor_invoices(id INTEGER, vendor_id INTEGER, purchase_order_id INTEGER,
+                invoice_number TEXT, invoice_date DATE, due_date DATE,
+                total_amount NUMERIC, status TEXT)
+  vendor_id matches vendors.id; purchase_order_id matches purchase_orders.id.
+  Seeded invoice totals equal the related purchase order item totals.
+
+vendor_payments(id INTEGER, invoice_id INTEGER, payment_date DATE,
+                amount NUMERIC, payment_method TEXT, status TEXT, reference TEXT)
+  invoice_id matches vendor_invoices.id. Sum completed payments to find paid
+  amounts; some invoices are unpaid or partially paid.
+
+support_tickets(id INTEGER, customer_id INTEGER, assigned_employee_id INTEGER,
+                subject TEXT, description TEXT, priority TEXT, status TEXT,
+                channel TEXT, opened_at TIMESTAMPTZ, closed_at TIMESTAMPTZ)
+  customer_id matches customers.id; assigned_employee_id matches employees.id
+  when it is not NULL.
 """
 
-SYSTEM_PROMPT = f"""You turn questions about a company database into one SQLite query.
+SYSTEM_PROMPT = f"""You turn questions about a company database into one PostgreSQL query.
 
 {SCHEMA_TEXT}
 
@@ -40,7 +129,11 @@ Rules:
 - Write exactly one read-only SELECT statement. No other statement type.
   Use no semicolon except one at the very end.
 - Use only the tables and columns listed above. Never invent a column.
-- For dates, use SQLite functions, for example date('now', '-5 years').
+- For current employee office assignments, filter employee_location_history
+  with end_date IS NULL. Include the date range when reporting past offices.
+- Do not join sales and orders to sum revenue; orders mirror sales. Use one
+  representation for a revenue total.
+- For dates, use PostgreSQL syntax, for example CURRENT_DATE - INTERVAL '5 years'.
 - Give result columns readable aliases.
 - If the question cannot be answered from these tables, set "answerable" to false.
 - Write the explanation for a non-technical manager: 2 to 4 short plain sentences,
